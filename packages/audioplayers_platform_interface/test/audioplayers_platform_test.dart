@@ -186,6 +186,11 @@ void main() {
             eventType: AudioEventType.loopWrap,
             loopWrapPosition: Duration(milliseconds: 1500),
           ),
+          const AudioEvent(
+            eventType: AudioEventType.playingChanged,
+            isPlaying: false,
+            playingChangeReason: 'focusLoss',
+          ),
         ]),
       );
 
@@ -207,6 +212,11 @@ void main() {
         <String, dynamic>{
           'event': 'audio.onLoopWrap',
           'value': 1500,
+        },
+        <String, dynamic>{
+          'event': 'audio.onPlayingChanged',
+          'value': false,
+          'reason': 'focusLoss',
         },
       ];
       for (final byteData in byteDataList) {

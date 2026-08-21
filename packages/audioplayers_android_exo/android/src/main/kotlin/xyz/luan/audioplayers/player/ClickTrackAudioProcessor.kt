@@ -54,6 +54,9 @@ class ClickTrackAudioProcessor : BaseAudioProcessor() {
         this.config = config
     }
 
+    /** Whether clicks are currently being mixed in (for stall diagnostics). */
+    fun isEnabledForDiagnostics(): Boolean = config?.enabled == true
+
     /**
      * Announces the media position the stream will restart at. Call before
      * the player operation that triggers the sink flush (seekTo/stop/

@@ -3,6 +3,8 @@ package xyz.luan.audioplayers.player
 import android.content.Context
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.SystemClock
 import android.util.Log
 import android.util.SparseArray
 import androidx.annotation.RequiresApi
@@ -21,6 +23,7 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.PlayerMessage
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.MediaSource
@@ -38,6 +41,26 @@ class ExoPlayerWrapper(
 
     companion object {
         private const val TAG = "ExoPlayerWrapper"
+
+        /** How often the stall watchdog samples the engine position while playing. */
+        private const val STALL_POLL_MS = 500L
+
+        /**
+         * Playing, not at the end, yet the position has not moved for this
+         * long: the engine is stalled. A healthy ExoPlayer advances its
+         * position every ~20 ms; seeks and rebuffering of a local file finish
+         * in well under a second.
+         */
+        private const val STALL_THRESHOLD_MS = 2000L
+
+        /** Soft recoveries (flush via seek) before escalating to a full re-prepare. */
+        private const val STALL_SOFT_RECOVERY_ATTEMPTS = 2
+
+        /** Total recovery attempts before giving up and reporting the player as stopped. */
+        private const val STALL_MAX_RECOVERY_ATTEMPTS = 4
+
+        /** Slack at the end of the track where a frozen position is the natural EOS drain. */
+        private const val STALL_END_OF_TRACK_SLACK_MS = 250L
     }
 
     // Position tracking for Signalsmith mode
@@ -49,10 +72,13 @@ class ExoPlayerWrapper(
 
     class ExoPlayerListener(private val wrappedPlayer: WrappedPlayer) : androidx.media3.common.Player.Listener {
         override fun onPlayerError(error: PlaybackException) {
+            // A player error leaves ExoPlayer idle: playback HAS stopped. Route
+            // through onPlaybackError so Dart learns the player is no longer
+            // playing (the error stream alone is ignored by most callers).
             if (error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
                 error.errorCode == PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND
             ) {
-                wrappedPlayer.handleError(
+                wrappedPlayer.onPlaybackError(
                     errorCode = "AndroidAudioError",
                     errorMessage = "Failed to set source. For troubleshooting, see: " +
                         "https://github.com/bluefireteam/audioplayers/blob/main/troubleshooting.md",
@@ -60,7 +86,7 @@ class ExoPlayerWrapper(
                 )
                 return
             }
-            wrappedPlayer.handleError(
+            wrappedPlayer.onPlaybackError(
                 errorCode = error.errorCodeName,
                 errorMessage = error.message,
                 errorDetails = error.stackTraceToString(),
@@ -101,6 +127,180 @@ class ExoPlayerWrapper(
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     private var loopMessage: PlayerMessage? = null
 
+    // ---- Stall watchdog (RL: "audio just stops, play button still says playing") ----
+    //
+    // Field evidence (Pixel 8a, media3 1.9.0): the engine sat in playWhenReady
+    // with its position frozen for minutes while AudioFlinger removed the
+    // AudioTrack for underrun once per second ("BUFFER TIMEOUT ... due to
+    // underrun") and ExoPlayer flapped READY↔BUFFERING — i.e. the sink's
+    // AudioTrack was no longer being fed/played out, but no error was raised,
+    // so neither Dart nor the UI ever learned about it. The user's manual fix
+    // (seek, then pause/play) is exactly a sink flush + restart. This watchdog
+    // automates that: while playing, sample the position every STALL_POLL_MS;
+    // if it has not advanced for STALL_THRESHOLD_MS (and we are not at the end
+    // of the track), recover — first by a flush-seek to the current position
+    // (releases and recreates the AudioTrack, resets every AudioProcessor),
+    // then by a full stop/prepare/seek/play — and report diagnostics to Dart.
+    private val stallHandler: Handler by lazy { Handler(player.applicationLooper) }
+    private var stallWatchdogArmed = false
+    private var stallLastPositionMs = Long.MIN_VALUE
+    private var stallLastAdvanceElapsedMs = 0L
+    private var stallRecoveryAttempts = 0
+    private var stallRecoveryInProgress = false
+
+    // Diagnostics counters for the stall report.
+    private var audioUnderrunCount = 0
+    private var lastAudioSinkError: String? = null
+    private var lastPlaybackStateForDiag = Player.STATE_IDLE
+    private var playbackStateChangeCount = 0
+
+    private val stallCheck = object : Runnable {
+        override fun run() {
+            if (!stallWatchdogArmed) return
+            try {
+                checkForStall()
+            } catch (e: Exception) {
+                // The watchdog must never take playback down with it.
+                Log.w(TAG, "Stall check failed", e)
+            }
+            if (stallWatchdogArmed) {
+                stallHandler.postDelayed(this, STALL_POLL_MS)
+            }
+        }
+    }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    private val analyticsListener = object : AnalyticsListener {
+        override fun onAudioUnderrun(
+            eventTime: AnalyticsListener.EventTime,
+            bufferSize: Int,
+            bufferSizeMs: Long,
+            elapsedSinceLastFeedMs: Long,
+        ) {
+            audioUnderrunCount++
+            Log.w(TAG, "Audio underrun #$audioUnderrunCount (bufferSize=$bufferSize, bufferSizeMs=$bufferSizeMs, sinceLastFeedMs=$elapsedSinceLastFeedMs)")
+        }
+
+        override fun onAudioSinkError(eventTime: AnalyticsListener.EventTime, audioSinkError: Exception) {
+            lastAudioSinkError = "${audioSinkError.javaClass.simpleName}: ${audioSinkError.message}"
+            Log.w(TAG, "Audio sink error: $lastAudioSinkError")
+        }
+
+        override fun onPlaybackStateChanged(eventTime: AnalyticsListener.EventTime, state: Int) {
+            lastPlaybackStateForDiag = state
+            playbackStateChangeCount++
+        }
+    }
+
+    private fun armStallWatchdog() {
+        // Re-arming while armed must NOT reset the tracking: a stalled engine
+        // flaps READY↔BUFFERING and every READY re-enters start() (prepared →
+        // focus → start); resetting here would hide exactly the stall we are
+        // trying to catch.
+        if (stallWatchdogArmed) return
+        stallWatchdogArmed = true
+        resetStallTracking()
+        stallHandler.postDelayed(stallCheck, STALL_POLL_MS)
+    }
+
+    private fun disarmStallWatchdog() {
+        stallWatchdogArmed = false
+        stallHandler.removeCallbacks(stallCheck)
+        resetStallTracking()
+    }
+
+    private fun resetStallTracking() {
+        stallLastPositionMs = Long.MIN_VALUE
+        stallLastAdvanceElapsedMs = SystemClock.elapsedRealtime()
+    }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    private fun checkForStall() {
+        if (stallRecoveryInProgress) return
+        if (!player.playWhenReady) {
+            resetStallTracking()
+            return
+        }
+        val state = player.playbackState
+        if (state == Player.STATE_IDLE || state == Player.STATE_ENDED) {
+            resetStallTracking()
+            return
+        }
+
+        val now = SystemClock.elapsedRealtime()
+        val position = player.currentPosition
+        if (position != stallLastPositionMs) {
+            // Healthy: the engine is moving. A sustained healthy stretch also
+            // clears the attempt budget for the next, unrelated stall.
+            if (stallLastPositionMs != Long.MIN_VALUE &&
+                now - stallLastAdvanceElapsedMs < STALL_THRESHOLD_MS
+            ) {
+                stallRecoveryAttempts = 0
+            }
+            stallLastPositionMs = position
+            stallLastAdvanceElapsedMs = now
+            return
+        }
+        if (now - stallLastAdvanceElapsedMs < STALL_THRESHOLD_MS) return
+
+        // Frozen at (or past) the end of the track: that is the normal EOS
+        // drain, ExoPlayer will report ENDED by itself.
+        val duration = player.duration
+        if (duration != TIME_UNSET && position >= duration - STALL_END_OF_TRACK_SLACK_MS) {
+            resetStallTracking()
+            return
+        }
+
+        stallRecoveryAttempts++
+        val diagnostics = buildStallDiagnostics(position, now - stallLastAdvanceElapsedMs)
+        Log.e(TAG, "Playback stalled (attempt $stallRecoveryAttempts): $diagnostics")
+
+        if (stallRecoveryAttempts > STALL_MAX_RECOVERY_ATTEMPTS) {
+            // Give up: stop hammering the engine, tell Dart playback is over.
+            disarmStallWatchdog()
+            player.pause()
+            wrappedPlayer.onStall(diagnostics, recovered = false)
+            return
+        }
+
+        stallRecoveryInProgress = true
+        try {
+            val contentPositionMs = getCurrentPosition().toLong().coerceAtLeast(0L)
+            if (stallRecoveryAttempts <= STALL_SOFT_RECOVERY_ATTEMPTS) {
+                // Soft: a seek flushes the sink — the AudioTrack is released and
+                // recreated, every AudioProcessor is flushed — and re-anchors
+                // the click grid / Signalsmith tracking like any user seek.
+                performSeek(contentPositionMs)
+            } else {
+                // Hard: rebuild the whole pipeline (renderers, decoder, sink).
+                player.stop()
+                player.prepare()
+                performSeek(contentPositionMs)
+            }
+            player.play()
+            wrappedPlayer.onStall(diagnostics, recovered = true)
+        } finally {
+            stallRecoveryInProgress = false
+            // Give the recovery a full threshold before judging it.
+            resetStallTracking()
+        }
+    }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    private fun buildStallDiagnostics(positionMs: Long, frozenForMs: Long): String {
+        return "exoPositionMs=$positionMs frozenForMs=$frozenForMs " +
+            "state=${player.playbackState} lastStateEvent=$lastPlaybackStateForDiag " +
+            "stateChanges=$playbackStateChangeCount playWhenReady=${player.playWhenReady} " +
+            "isPlaying=${player.isPlaying} bufferedMs=${player.bufferedPosition} " +
+            "durationMs=${player.duration} contentPositionMs=${getCurrentPosition()} " +
+            "signalsmith=${signalsmithAudioProcessor.isSignalsmithActive()} speed=$signalsmithSpeed " +
+            "useSignalsmithForRate=$useSignalsmithForRate " +
+            "clickTrack=${clickTrackAudioProcessor.isEnabledForDiagnostics()} " +
+            "loopRegion=$loopRegion underruns=$audioUnderrunCount " +
+            "lastSinkError=$lastAudioSinkError attempts=$stallRecoveryAttempts " +
+            "sdk=${Build.VERSION.SDK_INT} device=${Build.MANUFACTURER}/${Build.MODEL}"
+    }
+
     init {
         player = createPlayer(appContext)
     }
@@ -129,6 +329,7 @@ class ExoPlayerWrapper(
 
         return ExoPlayer.Builder(appContext).setRenderersFactory(renderersFactory).build().apply {
             addListener(ExoPlayerListener(wrappedPlayer))
+            addAnalyticsListener(analyticsListener)
         }
     }
 
@@ -158,14 +359,24 @@ class ExoPlayerWrapper(
     }
 
     override fun start() {
+        // After a playback error (or a failed stall recovery) ExoPlayer is
+        // idle; play() alone would be a silent no-op. Re-prepare so the
+        // user's next tap on play actually produces sound again.
+        if (player.playbackState == Player.STATE_IDLE && player.mediaItemCount > 0) {
+            Log.i(TAG, "start() on an idle player: re-preparing")
+            player.prepare()
+        }
         player.play()
+        armStallWatchdog()
     }
 
     override fun pause() {
+        disarmStallWatchdog()
         player.pause()
     }
 
     override fun stop() {
+        disarmStallWatchdog()
         player.pause()
         // Anchor before the seek: the sink flush it triggers arrives later
         // on the playback thread and adopts this position.
@@ -205,6 +416,7 @@ class ExoPlayerWrapper(
 
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     override fun release() {
+        disarmStallWatchdog()
         loopMessage?.cancel()
         loopMessage = null
         // Drop the region too: WrappedPlayer re-applies it via
@@ -215,8 +427,10 @@ class ExoPlayerWrapper(
         player.clearMediaItems()
     }
 
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     override fun dispose() {
         release()
+        player.removeAnalyticsListener(analyticsListener)
         player.release()
     }
 

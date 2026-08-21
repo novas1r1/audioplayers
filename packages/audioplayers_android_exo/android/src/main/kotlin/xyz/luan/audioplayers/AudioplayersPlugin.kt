@@ -298,6 +298,20 @@ class AudioplayersPlugin : FlutterPlugin {
     fun handleLoopWrap(player: WrappedPlayer, positionMs: Int) {
         player.eventHandler.success("audio.onLoopWrap", hashMapOf("value" to positionMs))
     }
+
+    /**
+     * Reports that the engine's effective playing state changed for a reason
+     * that did NOT originate from a Dart call: an audio-focus loss paused it,
+     * a focus gain resumed it, or a playback error / failed stall recovery
+     * stopped it. Without this the Dart `AudioPlayer.state` (and the app UI)
+     * keeps saying "playing" while nothing is audible.
+     */
+    fun handlePlayingChanged(player: WrappedPlayer, isPlaying: Boolean, reason: String) {
+        player.eventHandler.success(
+            "audio.onPlayingChanged",
+            hashMapOf("value" to isPlaying, "reason" to reason),
+        )
+    }
 }
 
 private inline fun <reified T : Enum<T>> MethodCall.enumArgument(name: String): T? {

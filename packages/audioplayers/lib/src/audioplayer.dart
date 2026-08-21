@@ -96,6 +96,8 @@ class AudioPlayer {
 
   late final StreamSubscription _onLogStreamSubscription;
 
+  late final StreamSubscription _onNativePlayingChangedSubscription;
+
   /// Stream controller to be able to get a stream on initialization, before the
   /// native event stream is ready via [_create] method.
   final _eventStreamController = StreamController<AudioEvent>.broadcast();
@@ -150,6 +152,15 @@ class AudioPlayer {
       .where((event) => event.eventType == AudioEventType.loopWrap)
       .map((event) => event.loopWrapPosition!);
 
+  /// Engine-side playing-state changes that no Dart call requested: the
+  /// platform paused playback on an audio-focus loss, resumed it on focus
+  /// gain, or stopped it after a playback error / failed stall recovery.
+  /// [state] follows these automatically; listen here for the raw signal.
+  /// Currently emitted by the Android implementation only.
+  Stream<bool> get onNativePlayingChanged => eventStream
+      .where((event) => event.eventType == AudioEventType.playingChanged)
+      .map((event) => event.isPlaying!);
+
   Stream<bool> get _onPrepared => eventStream
       .where((event) => event.eventType == AudioEventType.prepared)
       .map((event) => event.isPrepared!);
@@ -167,6 +178,23 @@ class AudioPlayer {
         AudioPlayerException(this, cause: e),
         stackTrace,
       ),
+    );
+    _onNativePlayingChangedSubscription = onNativePlayingChanged.listen(
+      (isPlaying) async {
+        // Mirror the engine's truth into [state] so UIs bound to
+        // [onPlayerStateChanged] stop claiming "playing" over silence.
+        if (_playerState == PlayerState.disposed) return;
+        if (!isPlaying && _playerState == PlayerState.playing) {
+          state = PlayerState.paused;
+          await _positionUpdater?.stopAndUpdate();
+        } else if (isPlaying && _playerState == PlayerState.paused) {
+          state = PlayerState.playing;
+          _positionUpdater?.start();
+        }
+      },
+      onError: (Object _, [StackTrace? __]) {
+        /* Errors are already handled via log stream */
+      },
     );
     _onPlayerCompleteStreamSubscription = onPlayerComplete.listen(
       (_) async {
@@ -596,6 +624,7 @@ class AudioPlayer {
       if (!_playerStateController.isClosed) _playerStateController.close(),
       _onPlayerCompleteStreamSubscription.cancel(),
       _onLogStreamSubscription.cancel(),
+      _onNativePlayingChangedSubscription.cancel(),
       _eventStreamSubscription.cancel(),
       _eventStreamController.close(),
     ];

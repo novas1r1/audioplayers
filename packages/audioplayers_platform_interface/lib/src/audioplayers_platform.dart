@@ -318,6 +318,12 @@ mixin EventChannelAudioplayersPlatform
                   ? Duration(milliseconds: millis)
                   : Duration.zero,
             );
+          case 'audio.onPlayingChanged':
+            return AudioEvent(
+              eventType: AudioEventType.playingChanged,
+              isPlaying: map.getBool('value'),
+              playingChangeReason: map.getString('reason'),
+            );
           case 'audio.onPrepared':
             final isPrepared = map.getBool('value');
             return AudioEvent(

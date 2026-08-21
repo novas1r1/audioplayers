@@ -35,6 +35,15 @@ class SignalsmithAudioProcessor : BaseAudioProcessor() {
     private var configuredChannels: Int = 0
     
     private var nativeLibraryLoaded = false
+
+    /**
+     * Guards every native call. Speed/pitch changes arrive on the platform
+     * (main) thread while queueInput/onFlush/onReset run on ExoPlayer's
+     * playback thread; the native stretcher is not thread-safe and onReset
+     * destroys the handle — an unguarded setPitchScale could race a destroy
+     * (use-after-free) or corrupt the stretcher mid-process.
+     */
+    private val nativeLock = Any()
     
     init {
         try {
@@ -58,13 +67,15 @@ class SignalsmithAudioProcessor : BaseAudioProcessor() {
         
         Log.i(TAG, "setSpeed called: $previousSpeed -> ${this.speed}, handle=$handle, enabled=$enabled, nativeLoaded=$nativeLibraryLoaded")
         
-        if (handle != 0L && enabled) {
-            // Time ratio is inverse of speed: slower playback = higher ratio
-            val timeRatio = 1.0 / this.speed
-            SignalsmithNative.setTimeRatio(handle, timeRatio)
-            Log.i(TAG, "Applied Signalsmith timeRatio: $timeRatio for speed ${this.speed}")
-        } else {
-            Log.w(TAG, "Cannot apply speed: handle=$handle, enabled=$enabled")
+        synchronized(nativeLock) {
+            if (handle != 0L && enabled) {
+                // Time ratio is inverse of speed: slower playback = higher ratio
+                val timeRatio = 1.0 / this.speed
+                SignalsmithNative.setTimeRatio(handle, timeRatio)
+                Log.i(TAG, "Applied Signalsmith timeRatio: $timeRatio for speed ${this.speed}")
+            } else {
+                Log.w(TAG, "Cannot apply speed: handle=$handle, enabled=$enabled")
+            }
         }
     }
     
@@ -77,8 +88,10 @@ class SignalsmithAudioProcessor : BaseAudioProcessor() {
 
         Log.i(TAG, "setPitchScale called: ${this.pitchScale}, handle=$handle, enabled=$enabled")
 
-        if (handle != 0L && enabled) {
-            SignalsmithNative.setPitchScale(handle, this.pitchScale)
+        synchronized(nativeLock) {
+            if (handle != 0L && enabled) {
+                SignalsmithNative.setPitchScale(handle, this.pitchScale)
+            }
         }
     }
 
@@ -106,6 +119,7 @@ class SignalsmithAudioProcessor : BaseAudioProcessor() {
             throw UnhandledAudioFormatException(inputAudioFormat)
         }
         
+        synchronized(nativeLock) {
         // Destroy previous instance if configuration changed
         if (handle != 0L && 
             (configuredSampleRate != inputAudioFormat.sampleRate || 
@@ -143,6 +157,7 @@ class SignalsmithAudioProcessor : BaseAudioProcessor() {
             }
         }
         
+        }
         // Output format is the same as input (we don't change sample rate or channels)
         return inputAudioFormat
     }
@@ -190,18 +205,30 @@ class SignalsmithAudioProcessor : BaseAudioProcessor() {
         inputBuffer.order(originalOrder)
         
         // Process through Signalsmith
-        SignalsmithNative.process(handle, inputShortBuffer, sampleFrames)
-        
-        // Retrieve available output
-        val availableFrames = SignalsmithNative.available(handle)
-        if (availableFrames > 0) {
-            // Ensure output buffer is large enough
-            val outputSamples = availableFrames * channels
-            if (outputShortBuffer.size < outputSamples) {
-                outputShortBuffer = ShortArray(outputSamples)
+        val retrievedFrames: Int
+        synchronized(nativeLock) {
+            if (handle == 0L) {
+                // Destroyed underneath us (reset): nothing to output for this buffer.
+                val outputBuffer = replaceOutputBuffer(0)
+                outputBuffer.flip()
+                return
             }
-            
-            val retrievedFrames = SignalsmithNative.retrieve(handle, outputShortBuffer, availableFrames)
+            SignalsmithNative.process(handle, inputShortBuffer, sampleFrames)
+
+            // Retrieve available output
+            val availableFrames = SignalsmithNative.available(handle)
+            if (availableFrames > 0) {
+                // Ensure output buffer is large enough
+                val outputSamples = availableFrames * channels
+                if (outputShortBuffer.size < outputSamples) {
+                    outputShortBuffer = ShortArray(outputSamples)
+                }
+                retrievedFrames = SignalsmithNative.retrieve(handle, outputShortBuffer, availableFrames)
+            } else {
+                retrievedFrames = 0
+            }
+        }
+        if (retrievedFrames > 0) {
             val retrievedSamples = retrievedFrames * channels
             val outputBytes = retrievedSamples * bytesPerSample
             
@@ -222,6 +249,7 @@ class SignalsmithAudioProcessor : BaseAudioProcessor() {
     
     override fun onQueueEndOfStream() {
         // Flush remaining samples
+        synchronized(nativeLock) {
         if (handle != 0L && enabled) {
             // Process an empty buffer to signal end
             val channels = configuredChannels
@@ -247,39 +275,46 @@ class SignalsmithAudioProcessor : BaseAudioProcessor() {
                 outputBuffer.flip()
             }
         }
+        }
         
         super.onQueueEndOfStream()
     }
     
     override fun onFlush() {
         super.onFlush()
-        if (handle != 0L) {
-            SignalsmithNative.reset(handle)
-            // Reapply settings in case the native reset cleared them
-            SignalsmithNative.setTimeRatio(handle, 1.0 / speed)
-            SignalsmithNative.setPitchScale(handle, pitchScale)
-            Log.d(TAG, "Flushed Signalsmith state")
+        synchronized(nativeLock) {
+            if (handle != 0L) {
+                SignalsmithNative.reset(handle)
+                // Reapply settings in case the native reset cleared them
+                SignalsmithNative.setTimeRatio(handle, 1.0 / speed)
+                SignalsmithNative.setPitchScale(handle, pitchScale)
+                Log.d(TAG, "Flushed Signalsmith state")
+            }
         }
     }
     
     override fun onReset() {
         super.onReset()
-        if (handle != 0L) {
-            SignalsmithNative.destroy(handle)
-            handle = 0
-            Log.d(TAG, "Reset: destroyed Signalsmith instance")
+        synchronized(nativeLock) {
+            if (handle != 0L) {
+                SignalsmithNative.destroy(handle)
+                handle = 0
+                Log.d(TAG, "Reset: destroyed Signalsmith instance")
+            }
+            configuredSampleRate = 0
+            configuredChannels = 0
         }
-        configuredSampleRate = 0
-        configuredChannels = 0
     }
     
     /**
      * Get the latency introduced by Signalsmith in milliseconds.
      */
     fun getLatencyMs(): Int {
-        if (handle == 0L || configuredSampleRate == 0) return 0
-        val latencyFrames = SignalsmithNative.getLatency(handle)
-        return (latencyFrames * 1000) / configuredSampleRate
+        synchronized(nativeLock) {
+            if (handle == 0L || configuredSampleRate == 0) return 0
+            val latencyFrames = SignalsmithNative.getLatency(handle)
+            return (latencyFrames * 1000) / configuredSampleRate
+        }
     }
 }
 

@@ -126,24 +126,52 @@ class WrappedPlayer internal constructor(
     var playing = false
     var shouldSeekTo = -1
 
+    /**
+     * True while a transient audio-focus loss has paused the engine underneath
+     * a [playing] == true state. Cleared when focus is regained (engine
+     * restarted) or when Dart itself pauses/resumes.
+     */
+    private var suspendedByFocusLoss = false
+
     private val focusManager = FocusManager.create(
         this,
         onGranted = {
             // Check if in playing state, as the focus can also be gained e.g. after a phone call, even if not playing.
             if (playing) {
                 player?.start()
+                if (suspendedByFocusLoss) {
+                    suspendedByFocusLoss = false
+                    notifyPlayingChanged(true, "focusGain")
+                }
             }
         },
         onLoss = { isTransient ->
             if (isTransient) {
                 // Do not check or set playing state, as the state should be recovered after granting focus again.
                 player?.pause()
+                if (playing) {
+                    suspendedByFocusLoss = true
+                    notifyPlayingChanged(false, "focusLossTransient")
+                }
             } else {
                 // Audio focus won't be recovered
+                val wasPlaying = playing
                 pause()
+                if (wasPlaying) {
+                    notifyPlayingChanged(false, "focusLoss")
+                }
             }
         },
     )
+
+    /**
+     * Surfaces an engine-side playing-state change to Dart (see
+     * [AudioplayersPlugin.handlePlayingChanged]). Only called for changes Dart
+     * did not itself request.
+     */
+    private fun notifyPlayingChanged(isPlaying: Boolean, reason: String) {
+        ref.handlePlayingChanged(this, isPlaying, reason)
+    }
 
     fun updateAudioContext(audioContext: AudioContextAndroid) {
         if (context == audioContext) {
@@ -198,11 +226,16 @@ class WrappedPlayer internal constructor(
      * Playback handling methods
      */
     fun resume() {
-        if (!playing && !released) {
-            playing = true
-            if (prepared) {
-                requestFocusAndStart()
-            }
+        if (released) return
+        // Deliberately idempotent: a resume while `playing` is already true
+        // must still (re)start the engine. After a transient focus loss the
+        // engine is paused underneath `playing == true`; the user tapping play
+        // then has to actually produce sound, not be a no-op (which left the
+        // UI stuck on "playing" with silence).
+        playing = true
+        suspendedByFocusLoss = false
+        if (prepared) {
+            requestFocusAndStart()
         }
     }
 
@@ -244,6 +277,7 @@ class WrappedPlayer internal constructor(
     }
 
     fun pause() {
+        suspendedByFocusLoss = false
         if (playing) {
             playing = false
             if (prepared) {
@@ -323,6 +357,46 @@ class WrappedPlayer internal constructor(
         // loop restarts).
         resolveDeferredSeek()
         ref.handleError(this, errorCode, errorMessage, errorDetails)
+    }
+
+    /**
+     * A fatal engine error (ExoPlayer `onPlayerError`): playback has stopped,
+     * the engine is idle. Report the error AND tell Dart the player is no
+     * longer playing — the error stream alone is ignored by most callers, so
+     * the UI kept showing "playing" over silence. The next `resume()` calls
+     * `start()`, which re-prepares an idle ExoPlayer (see ExoPlayerWrapper).
+     */
+    fun onPlaybackError(errorCode: String?, errorMessage: String?, errorDetails: Any?) {
+        val wasPlaying = playing
+        playing = false
+        suspendedByFocusLoss = false
+        handleError(errorCode, errorMessage, errorDetails)
+        if (wasPlaying) {
+            notifyPlayingChanged(false, "error:$errorCode")
+        }
+    }
+
+    /**
+     * The engine stalled (position frozen while playing) and the wrapper
+     * recovered — or gave up. Forwarded to Dart as a log line with a fixed
+     * prefix so the app can ship it as a diagnostic report; on a failed
+     * recovery the playing state is reported as stopped too.
+     */
+    fun onStall(diagnostics: String, recovered: Boolean) {
+        handleLog("$STALL_LOG_PREFIX recovered=$recovered $diagnostics")
+        if (!recovered) {
+            val wasPlaying = playing
+            playing = false
+            suspendedByFocusLoss = false
+            if (wasPlaying) {
+                notifyPlayingChanged(false, "stall")
+            }
+        }
+    }
+
+    companion object {
+        /** Prefix of the `audio.onLog` line that carries stall diagnostics. */
+        const val STALL_LOG_PREFIX = "[audioplayers-stall]"
     }
 
     /**

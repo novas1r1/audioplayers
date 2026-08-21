@@ -7,6 +7,12 @@ enum AudioEventType {
   complete,
   prepared,
   loopWrap,
+
+  /// The engine's effective playing state changed for a reason no Dart call
+  /// requested (audio-focus loss/gain, playback error, failed stall
+  /// recovery). Carries [AudioEvent.isPlaying] and
+  /// [AudioEvent.playingChangeReason].
+  playingChanged,
 }
 
 /// Event emitted from the platform implementation.
@@ -21,6 +27,8 @@ class AudioEvent {
     this.logMessage,
     this.isPrepared,
     this.loopWrapPosition,
+    this.isPlaying,
+    this.playingChangeReason,
   });
 
   /// The type of the event.
@@ -41,6 +49,13 @@ class AudioEvent {
   /// satisfy a pending user seek's completion future.
   final Duration? loopWrapPosition;
 
+  /// Whether the engine is playing after an [AudioEventType.playingChanged].
+  final bool? isPlaying;
+
+  /// Why the engine changed its playing state (e.g. `focusLoss`,
+  /// `focusLossTransient`, `focusGain`, `error:<code>`, `stall`).
+  final String? playingChangeReason;
+
   @override
   bool operator ==(Object other) {
     return identical(this, other) ||
@@ -50,7 +65,9 @@ class AudioEvent {
             duration == other.duration &&
             logMessage == other.logMessage &&
             isPrepared == other.isPrepared &&
-            loopWrapPosition == other.loopWrapPosition;
+            loopWrapPosition == other.loopWrapPosition &&
+            isPlaying == other.isPlaying &&
+            playingChangeReason == other.playingChangeReason;
   }
 
   @override
@@ -60,6 +77,8 @@ class AudioEvent {
         logMessage,
         isPrepared,
         loopWrapPosition,
+        isPlaying,
+        playingChangeReason,
       );
 
   @override
@@ -69,7 +88,9 @@ class AudioEvent {
         'duration: $duration, '
         'logMessage: $logMessage, '
         'isPrepared: $isPrepared, '
-        'loopWrapPosition: $loopWrapPosition'
+        'loopWrapPosition: $loopWrapPosition, '
+        'isPlaying: $isPlaying, '
+        'playingChangeReason: $playingChangeReason'
         ')';
   }
 }

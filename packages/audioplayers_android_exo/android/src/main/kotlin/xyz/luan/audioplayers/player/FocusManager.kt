@@ -33,34 +33,54 @@ abstract class FocusManager {
     protected val audioManager: AudioManager
         get() = player.audioManager
 
+    /**
+     * Whether our focus request is currently granted and not lost. While
+     * true, [maybeRequestAudioFocus] grants immediately without another
+     * AudioManager round trip: the engine calls it on every prepared/ready
+     * transition, and a player flapping READY↔BUFFERING (e.g. while stalled)
+     * otherwise hammers system_server with ~10 focus requests per second.
+     */
+    private var focusHeld = false
+
     fun maybeRequestAudioFocus() {
         if (context != player.context) {
             context = player.context
+            focusHeld = false
             updateAudioFocusRequest()
         }
-        if (hasAudioFocusRequest()) {
-            requestAudioFocus()
-        } else {
+        if (!hasAudioFocusRequest()) {
             // Grant without requesting focus, if it is AudioManager.AUDIOFOCUS_NONE
             onGranted()
+        } else if (focusHeld) {
+            onGranted()
+        } else {
+            requestAudioFocus()
         }
     }
 
     protected abstract fun requestAudioFocus()
 
-    abstract fun handleStop()
+    protected abstract fun abandonAudioFocus()
+
+    fun handleStop() {
+        focusHeld = false
+        abandonAudioFocus()
+    }
 
     protected fun handleFocusResult(result: Int) {
         when (result) {
             AudioManager.AUDIOFOCUS_REQUEST_GRANTED -> {
+                focusHeld = true
                 onGranted()
             }
 
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                focusHeld = false
                 onLoss(true)
             }
 
             AudioManager.AUDIOFOCUS_LOSS -> {
+                focusHeld = false
                 onLoss(false)
             }
         }
@@ -95,7 +115,7 @@ private class LegacyFocusManager(
         }
     }
 
-    override fun handleStop() {
+    override fun abandonAudioFocus() {
         if (hasAudioFocusRequest()) {
             @Suppress("DEPRECATION")
             audioManager.abandonAudioFocus(audioFocusChangeListener)
@@ -142,7 +162,7 @@ private class ModernFocusManager(
         }
     }
 
-    override fun handleStop() {
+    override fun abandonAudioFocus() {
         if (hasAudioFocusRequest()) {
             audioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
         }

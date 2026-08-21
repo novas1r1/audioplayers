@@ -155,5 +155,50 @@ void main() {
       audioEvents.forEach(platform.eventStreamControllers['p1']!.add);
       await platform.eventStreamControllers['p1']!.close();
     });
+
+    test('native playing changes are mirrored into the player state',
+        () async {
+      await player.play(UrlSource('internet.com/file.mp3'));
+      expect(player.state, PlayerState.playing);
+
+      final states = <PlayerState>[];
+      final sub = player.onPlayerStateChanged.listen(states.add);
+
+      // Engine paused itself (e.g. audio-focus loss): state follows.
+      platform.eventStreamControllers['p1']!.add(
+        const AudioEvent(
+          eventType: AudioEventType.playingChanged,
+          isPlaying: false,
+          playingChangeReason: 'focusLossTransient',
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(player.state, PlayerState.paused);
+
+      // Engine resumed itself (focus regained): state follows.
+      platform.eventStreamControllers['p1']!.add(
+        const AudioEvent(
+          eventType: AudioEventType.playingChanged,
+          isPlaying: true,
+          playingChangeReason: 'focusGain',
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(player.state, PlayerState.playing);
+
+      // A "playing" report while already playing changes nothing.
+      platform.eventStreamControllers['p1']!.add(
+        const AudioEvent(
+          eventType: AudioEventType.playingChanged,
+          isPlaying: true,
+          playingChangeReason: 'focusGain',
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(states, [PlayerState.paused, PlayerState.playing]);
+
+      await sub.cancel();
+      await platform.eventStreamControllers['p1']!.close();
+    });
   });
 }
