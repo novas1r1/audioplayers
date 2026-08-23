@@ -1,5 +1,6 @@
 package xyz.luan.audioplayers.player
 
+import android.os.SystemClock
 import android.util.Log
 import androidx.media3.common.C
 import androidx.media3.common.audio.AudioProcessor
@@ -111,7 +112,38 @@ class SignalsmithAudioProcessor : BaseAudioProcessor() {
     fun isSignalsmithActive(): Boolean {
         return enabled && handle != 0L && (speed != 1.0f || pitchScale != 1.0)
     }
-    
+
+    // ---- Stall diagnostics (written on the playback thread, read on the
+    // handler thread; plain @Volatile longs, no allocation, no extra locking). ----
+    // The decisive question at a stall is whether the sink is still pulling
+    // audio from this processor. sigSinceInputMs answers it:
+    //  * small (sink still calls queueInput) + a high empty streak / flat
+    //    output counter  -> Signalsmith is fed but produces nothing => it is
+    //    the culprit;
+    //  * large (sink stopped calling)  -> the freeze is downstream (AudioTrack
+    //    write blocked / playback head frozen), not this processor.
+    @Volatile private var diagLastQueueInputElapsedMs = 0L
+    @Volatile private var diagTotalInputFrames = 0L
+    @Volatile private var diagTotalOutputFrames = 0L
+    @Volatile private var diagConsecutiveEmptyOutputs = 0
+    @Volatile private var diagLastAvailableFrames = 0
+    @Volatile private var diagActiveBufferCount = 0L
+    @Volatile private var diagPassthroughBufferCount = 0L
+
+    /** Compact processor state for the ExoPlayerWrapper stall report. */
+    fun diagnostics(): String {
+        val sinceInput = if (diagLastQueueInputElapsedMs == 0L) {
+            -1L
+        } else {
+            SystemClock.elapsedRealtime() - diagLastQueueInputElapsedMs
+        }
+        return "sigActive=${isSignalsmithActive()} sigSinceInputMs=$sinceInput " +
+            "sigInFrames=$diagTotalInputFrames sigOutFrames=$diagTotalOutputFrames " +
+            "sigInFlight=${diagTotalInputFrames - diagTotalOutputFrames} " +
+            "sigAvailable=$diagLastAvailableFrames sigEmptyStreak=$diagConsecutiveEmptyOutputs " +
+            "sigActiveBufs=$diagActiveBufferCount sigPassBufs=$diagPassthroughBufferCount"
+    }
+
     @Throws(UnhandledAudioFormatException::class)
     override fun onConfigure(inputAudioFormat: AudioFormat): AudioFormat {
         // Only handle 16-bit PCM audio
@@ -166,14 +198,16 @@ class SignalsmithAudioProcessor : BaseAudioProcessor() {
     
     override fun queueInput(inputBuffer: ByteBuffer) {
         frameCounter++
-        
+        diagLastQueueInputElapsedMs = SystemClock.elapsedRealtime()
+
         // Log every 100 frames to avoid spam
         if (frameCounter % 100 == 0L) {
             Log.d(TAG, "queueInput: frame=$frameCounter, active=${isSignalsmithActive()}, speed=$speed, handle=$handle, bytes=${inputBuffer.remaining()}")
         }
-        
+
         // Pass through if not active or no input
         if (!isSignalsmithActive() || !inputBuffer.hasRemaining()) {
+            diagPassthroughBufferCount++
             val remaining = inputBuffer.remaining()
             val outputBuffer = replaceOutputBuffer(remaining)
             // Copy byte-by-byte to avoid "source buffer is this buffer" error
@@ -206,6 +240,7 @@ class SignalsmithAudioProcessor : BaseAudioProcessor() {
         
         // Process through Signalsmith
         val retrievedFrames: Int
+        var availableSnapshot = 0
         synchronized(nativeLock) {
             if (handle == 0L) {
                 // Destroyed underneath us (reset): nothing to output for this buffer.
@@ -217,6 +252,7 @@ class SignalsmithAudioProcessor : BaseAudioProcessor() {
 
             // Retrieve available output
             val availableFrames = SignalsmithNative.available(handle)
+            availableSnapshot = availableFrames
             if (availableFrames > 0) {
                 // Ensure output buffer is large enough
                 val outputSamples = availableFrames * channels
@@ -227,6 +263,16 @@ class SignalsmithAudioProcessor : BaseAudioProcessor() {
             } else {
                 retrievedFrames = 0
             }
+        }
+        // Update stall diagnostics (cheap, non-allocating).
+        diagActiveBufferCount++
+        diagTotalInputFrames += sampleFrames
+        diagTotalOutputFrames += retrievedFrames
+        diagLastAvailableFrames = availableSnapshot
+        if (retrievedFrames == 0) {
+            diagConsecutiveEmptyOutputs++
+        } else {
+            diagConsecutiveEmptyOutputs = 0
         }
         if (retrievedFrames > 0) {
             val retrievedSamples = retrievedFrames * channels

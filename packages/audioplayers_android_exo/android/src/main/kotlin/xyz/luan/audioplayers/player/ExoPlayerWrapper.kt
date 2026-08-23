@@ -322,9 +322,14 @@ class ExoPlayerWrapper(
             "state=${player.playbackState} lastStateEvent=$lastPlaybackStateForDiag " +
             "stateChanges=$playbackStateChangeCount playWhenReady=${player.playWhenReady} " +
             "isPlaying=${player.isPlaying} bufferedMs=${player.bufferedPosition} " +
+            "totalBufferedMs=${player.totalBufferedDuration} isLoading=${player.isLoading} " +
             "durationMs=${player.duration} contentPositionMs=${getCurrentPosition()} " +
-            "signalsmith=${signalsmithAudioProcessor.isSignalsmithActive()} speed=$signalsmithSpeed " +
-            "useSignalsmithForRate=$useSignalsmithForRate " +
+            "speed=$signalsmithSpeed useSignalsmithForRate=$useSignalsmithForRate " +
+            // Processor-level state: distinguishes a Signalsmith stall (sink
+            // still feeding it, zero output) from a downstream AudioTrack freeze
+            // (sink stopped feeding it). This is the discriminator the plain
+            // "signalsmith=true" flag could not give.
+            "${signalsmithAudioProcessor.diagnostics()} " +
             "clickTrack=${clickTrackAudioProcessor.isEnabledForDiagnostics()} " +
             "loopRegion=$loopRegion underruns=$audioUnderrunCount " +
             "lastSinkError=$lastAudioSinkError attempts=$stallRecoveryAttempts " +
