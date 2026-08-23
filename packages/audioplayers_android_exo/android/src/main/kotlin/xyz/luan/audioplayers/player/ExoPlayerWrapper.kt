@@ -43,15 +43,33 @@ class ExoPlayerWrapper(
         private const val TAG = "ExoPlayerWrapper"
 
         /** How often the stall watchdog samples the engine position while playing. */
-        private const val STALL_POLL_MS = 500L
+        private const val STALL_POLL_MS = 150L
 
         /**
-         * Playing, not at the end, yet the position has not moved for this
-         * long: the engine is stalled. A healthy ExoPlayer advances its
-         * position every ~20 ms; seeks and rebuffering of a local file finish
-         * in well under a second.
+         * Fast path: the position is frozen AND there is already decoded audio
+         * buffered well ahead of it (see [STALL_BUFFERED_AHEAD_MS]). That is the
+         * exact signature of the field stall (position 85 594 ms frozen while
+         * 92 764 ms was buffered) — the data is ready, the sink just is not
+         * consuming it, so there is nothing legitimate to wait for. Recover
+         * almost immediately so the audible gap stays well under the ~2 s of
+         * silence that earns the bad reviews. A healthy engine advances its
+         * position every audio buffer (~5–20 ms), so 450 ms of no movement with
+         * data waiting cannot be anything but a stall.
          */
-        private const val STALL_THRESHOLD_MS = 2000L
+        private const val STALL_THRESHOLD_FAST_MS = 450L
+
+        /**
+         * Slow path: the position is frozen but nothing is buffered ahead — this
+         * could be a legitimate decode/IO wait, so stay conservative before
+         * touching the engine.
+         */
+        private const val STALL_THRESHOLD_SLOW_MS = 2000L
+
+        /**
+         * How far decoded audio must be buffered beyond the frozen position for
+         * the fast path to apply.
+         */
+        private const val STALL_BUFFERED_AHEAD_MS = 700L
 
         /** Soft recoveries (flush via seek) before escalating to a full re-prepare. */
         private const val STALL_SOFT_RECOVERY_ATTEMPTS = 2
@@ -233,7 +251,7 @@ class ExoPlayerWrapper(
             // Healthy: the engine is moving. A sustained healthy stretch also
             // clears the attempt budget for the next, unrelated stall.
             if (stallLastPositionMs != Long.MIN_VALUE &&
-                now - stallLastAdvanceElapsedMs < STALL_THRESHOLD_MS
+                now - stallLastAdvanceElapsedMs < STALL_THRESHOLD_FAST_MS
             ) {
                 stallRecoveryAttempts = 0
             }
@@ -241,7 +259,19 @@ class ExoPlayerWrapper(
             stallLastAdvanceElapsedMs = now
             return
         }
-        if (now - stallLastAdvanceElapsedMs < STALL_THRESHOLD_MS) return
+
+        // Choose the threshold by whether decoded audio is already waiting: if
+        // it is, the stall is real and there is nothing legitimate to wait for,
+        // so recover fast; otherwise stay conservative (could be a decode/IO
+        // wait). bufferedPosition is in the same media-time space as position.
+        val bufferedAheadMs = player.bufferedPosition - position
+        val threshold = if (bufferedAheadMs >= STALL_BUFFERED_AHEAD_MS) {
+            STALL_THRESHOLD_FAST_MS
+        } else {
+            STALL_THRESHOLD_SLOW_MS
+        }
+        val frozenForMs = now - stallLastAdvanceElapsedMs
+        if (frozenForMs < threshold) return
 
         // Frozen at (or past) the end of the track: that is the normal EOS
         // drain, ExoPlayer will report ENDED by itself.
@@ -252,7 +282,7 @@ class ExoPlayerWrapper(
         }
 
         stallRecoveryAttempts++
-        val diagnostics = buildStallDiagnostics(position, now - stallLastAdvanceElapsedMs)
+        val diagnostics = buildStallDiagnostics(position, frozenForMs)
         Log.e(TAG, "Playback stalled (attempt $stallRecoveryAttempts): $diagnostics")
 
         if (stallRecoveryAttempts > STALL_MAX_RECOVERY_ATTEMPTS) {
