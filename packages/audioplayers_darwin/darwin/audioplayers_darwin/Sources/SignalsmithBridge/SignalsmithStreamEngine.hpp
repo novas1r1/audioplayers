@@ -1,6 +1,6 @@
 // Platform-independent core of the iOS/macOS time-stretching player. Pure
 // C++17 with no Apple dependency, so its logic can be unit tested anywhere
-// (see test/stream_engine_test.cpp); SignalsmithStreamCore.mm wraps it with an
+// (see Tests/stream_engine_cpp/stream_engine_test.cpp); SignalsmithStreamCore.mm wraps it with an
 // AVAudioFile reader and a decoder thread.
 //
 // How it works
@@ -15,7 +15,17 @@
 //   seek bumps the requested generation; the renderer drops chunks of older
 //   generations, the decoder repositions the reader.
 // - The decoder wraps at the loop end itself, so the stretcher sees one
-//   continuous stream: loops are gapless and sample-exact.
+//   continuous stream: loops are gapless and sample-exact. It wraps only when
+//   it *reaches* the loop end; a position already past it plays on (as on
+//   Android, where the wrap is a PlayerMessage at the loop end).
+// - Changing the loop region bumps a *loop epoch*; chunks carry the epoch
+//   they were decoded under. The renderer keeps the queued chunks that still
+//   continue the audio linearly under the new region and tells the decoder
+//   where to continue. The decoder then rewinds its write index to the end of
+//   that kept audio, overwriting the rest (e.g. read-ahead that already
+//   wrapped at the old end): a soft reposition without dropout and without
+//   resetting the stretcher. Until the rewind is confirmed the renderer reads
+//   no further than the kept audio.
 // - The renderer counts consumed input frames in `T` (the stretcher's input
 //   timeline) and records which source frames each run of input came from
 //   (`Record`). The audible source frame is the one fed `lag` input frames
@@ -68,6 +78,7 @@ struct Chunk {
   uint32_t generation = 0;
   bool wrap = false;  // first chunk after the decoder wrapped to the loop start
   bool eos = false;   // end-of-stream marker (frames == 0)
+  uint32_t loopEpoch = 0;  // loop-region epoch the decoder used for this chunk
 };
 
 /// A run of consumed input: T range [t, t + length) played source frames
@@ -153,16 +164,22 @@ class Engine {
   }
 
   /// [start, end); end <= start or a negative start clears the region.
+  /// Single writer: call from one control thread only.
   void setLoop(int64_t start, int64_t end) {
-    // Disarm first, then publish start, then end with release: readers load
-    // end with acquire, so a valid end always comes with its matching start.
-    loopEnd_.store(-1, std::memory_order_release);
     if (start < 0 || end <= start) {
-      loopStart_.store(-1, std::memory_order_relaxed);
-      return;
+      start = -1;
+      end = -1;
     }
-    loopStart_.store(start, std::memory_order_relaxed);
-    loopEnd_.store(end, std::memory_order_release);
+    // Double-buffered seqlock: write the slot readers of the current epoch
+    // are not using, then publish its epoch. The fence orders the previous
+    // epoch store before these slot stores, so a reader that sees them also
+    // sees the epoch change and retries.
+    uint32_t next = loopEpoch_.load(std::memory_order_relaxed) + 1;
+    std::atomic_thread_fence(std::memory_order_release);
+    LoopSlot &slot = loopSlots_[next & 1];
+    slot.start.store(start, std::memory_order_relaxed);
+    slot.end.store(end, std::memory_order_relaxed);
+    loopEpoch_.store(next, std::memory_order_release);
   }
 
   // MARK: status (non-audio threads)
@@ -177,6 +194,15 @@ class Engine {
   }
 
   uint64_t loopWrapCount() const { return wrapCount_.load(std::memory_order_relaxed); }
+
+  /// True while the decoder should poll briskly: the renderer ran out of
+  /// audio, or a seek / loop change waits for the renderer to adopt it.
+  bool decoderShouldHurry() const {
+    return hungry_.load(std::memory_order_relaxed) ||
+           ackGeneration_.load(std::memory_order_relaxed) !=
+               requestedGeneration_.load(std::memory_order_relaxed) ||
+           loopAck_.load(std::memory_order_relaxed) != loopEpoch_.load(std::memory_order_relaxed);
+  }
 
   bool hasEnded() const {
     int64_t requested =
@@ -194,12 +220,25 @@ class Engine {
     uint32_t g = requestedGeneration_.load(std::memory_order_acquire);
     if (!decPositioned_ || g != decGen_) {
       decGen_ = g;
-      decPos_ = std::max<int64_t>(
-          0, std::min<int64_t>(seekTarget_.load(std::memory_order_relaxed), length_));
-      reader.seek(decPos_);
+      repositionDecoder(reader, seekTarget_.load(std::memory_order_relaxed));
       decPositioned_ = true;
-      decEosSent_ = false;
-      decNextWrap_ = false;
+    }
+    uint32_t ack = loopAck_.load(std::memory_order_acquire);
+    if (ack != decLoopEpoch_) {
+      // The renderer adopted a new loop region and kept the queued audio up
+      // to `resumeFrame_`: continue from there under the new region.
+      decLoopEpoch_ = ack;
+      // Discard everything decoded after the kept audio. The renderer does
+      // not read past keepIndex until rewoundEpoch_ confirms this, so no slot
+      // being rewritten is ever inspected.
+      writeIndex_.store(keepShared_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+      rewoundEpoch_.store(ack, std::memory_order_release);
+      int64_t resume = resumeFrame_.load(std::memory_order_relaxed);
+      if (resumeGeneration_.load(std::memory_order_relaxed) != decGen_) {
+        // Acked for another seek generation: restart ours from its target.
+        resume = seekTarget_.load(std::memory_order_relaxed);
+      }
+      if (resume >= 0) repositionDecoder(reader, resume);
     }
     if (decEosSent_) return ProduceResult::idle;
     uint64_t w = writeIndex_.load(std::memory_order_relaxed);
@@ -211,7 +250,7 @@ class Engine {
     for (int attempt = 0; attempt < 2; ++attempt) {
       int64_t ls = 0, le = 0;
       bool loopOn = loopRegion(ls, le) && ls < length_;
-      if (loopOn && decPos_ >= le) {
+      if (loopOn && decPos_ == le) {
         decPos_ = ls;
         reader.seek(decPos_);
         decNextWrap_ = true;
@@ -227,12 +266,14 @@ class Engine {
         ch.generation = decGen_;
         ch.wrap = decNextWrap_;
         ch.eos = false;
+        ch.loopEpoch = decLoopEpoch_;
         writeIndex_.store(w + 1, std::memory_order_release);
+        hungry_.store(false, std::memory_order_relaxed);
         decNextWrap_ = false;
         decPos_ += got;
         return ProduceResult::produced;
       }
-      if (loopOn && decPos_ > ls) {
+      if (loopOn && decPos_ > ls && decPos_ < le) {
         // The loop end lies past the real end of the file: wrap here instead.
         decPos_ = ls;
         reader.seek(decPos_);
@@ -246,6 +287,7 @@ class Engine {
     ch.generation = decGen_;
     ch.wrap = false;
     ch.eos = true;
+    ch.loopEpoch = decLoopEpoch_;
     writeIndex_.store(w + 1, std::memory_order_release);
     decEosSent_ = true;
     return ProduceResult::produced;
@@ -298,14 +340,27 @@ class Engine {
   std::atomic<int64_t> seekTarget_{0};
   std::atomic<double> rate_{1.0};
   std::atomic<double> pitch_{1.0};
-  std::atomic<int64_t> loopStart_{-1};
-  std::atomic<int64_t> loopEnd_{-1};
+  struct LoopSlot {
+    std::atomic<int64_t> start{-1};
+    std::atomic<int64_t> end{-1};
+  };
+  LoopSlot loopSlots_[2];
+  std::atomic<uint32_t> loopEpoch_{0};
 
   // Status, written by the renderer.
   std::atomic<int64_t> position_{0};
   std::atomic<uint32_t> ackGeneration_{0};
   std::atomic<uint64_t> wrapCount_{0};
   std::atomic<int64_t> endedGeneration_{-1};
+  // Loop-epoch handshake (renderer -> decoder): where to continue decoding.
+  std::atomic<uint32_t> loopAck_{0};
+  std::atomic<int64_t> resumeFrame_{-1};
+  std::atomic<uint32_t> resumeGeneration_{0};
+  std::atomic<uint64_t> keepShared_{0};
+  // Decoder -> renderer: the loop epoch whose rewind the decoder performed.
+  std::atomic<uint32_t> rewoundEpoch_{0};
+  // Renderer -> decoder: the last block ran short of audio.
+  std::atomic<bool> hungry_{false};
 
   // ---- decoder only ----
   uint32_t decGen_ = 0;
@@ -313,6 +368,7 @@ class Engine {
   bool decPositioned_ = false;
   bool decEosSent_ = false;
   bool decNextWrap_ = false;
+  uint32_t decLoopEpoch_ = 0;
   std::vector<float *> blockPtrs_;
 
   // ---- renderer only ----
@@ -333,6 +389,15 @@ class Engine {
   uint32_t wrapSeq_ = 0;
   uint32_t audibleWrapSeq_ = 0;
   int64_t fallbackPosition_ = 0;  // reported until the first record exists
+  int64_t nextSource_ = -1;       // source frame after the last one pulled (-1: none yet)
+  uint32_t renderLoopEpoch_ = 0;
+  // Chunks of an older loop epoch stay playable below this ring index (they
+  // continue the audio linearly under the current region); later ones are stale.
+  uint64_t keepIndex_ = 0;
+  // The last kept chunk may cross the new loop end: it plays only up to
+  // truncEnd_ (the decoder continues from there, i.e. wraps).
+  uint64_t truncIndex_ = UINT64_MAX;
+  int64_t truncEnd_ = 0;
 
   Record records_[kRecordCount];
   int recordHead_ = 0;  // next slot to write
@@ -354,10 +419,49 @@ class Engine {
     cursor_ = 0;
   }
 
+  /// Reads the loop region and returns its epoch; `start`/`end` always
+  /// belong to the same setLoop call.
+  uint32_t readLoop(int64_t &start, int64_t &end) const {
+    uint32_t epoch = loopEpoch_.load(std::memory_order_acquire);
+    for (int attempt = 0; attempt < 8; ++attempt) {
+      const LoopSlot &slot = loopSlots_[epoch & 1];
+      start = slot.start.load(std::memory_order_relaxed);
+      end = slot.end.load(std::memory_order_relaxed);
+      std::atomic_thread_fence(std::memory_order_acquire);
+      uint32_t again = loopEpoch_.load(std::memory_order_relaxed);
+      if (again == epoch) break;
+      epoch = again;
+    }
+    return epoch;
+  }
+
   bool loopRegion(int64_t &start, int64_t &end) const {
-    end = loopEnd_.load(std::memory_order_acquire);
-    start = loopStart_.load(std::memory_order_relaxed);
+    readLoop(start, end);
     return start >= 0 && end > start;
+  }
+
+  template <class Reader>
+  void repositionDecoder(Reader &reader, int64_t frame) {
+    decPos_ = std::max<int64_t>(0, std::min<int64_t>(frame, length_));
+    reader.seek(decPos_);
+    decEosSent_ = false;
+    decNextWrap_ = false;
+  }
+
+  /// Whether the chunk at ring index `index` of the current generation is
+  /// still valid under the renderer's loop epoch (a safety net: after the
+  /// decoder's rewind no stale chunk remains readable).
+  bool usable(uint64_t index, const Chunk &ch) const {
+    return ch.loopEpoch == renderLoopEpoch_ || index < keepIndex_;
+  }
+
+  /// End of the readable part of the ring: the write index, but no further
+  /// than the kept audio while the decoder has not yet rewound for the
+  /// current loop epoch.
+  uint64_t readLimit() const {
+    bool rewound = rewoundEpoch_.load(std::memory_order_acquire) == renderLoopEpoch_;
+    uint64_t w = writeIndex_.load(std::memory_order_acquire);
+    return rewound ? w : std::min(w, keepIndex_);
   }
 
   void writeHistory(float *const *src, int offset, int64_t atT, int frames) {
@@ -417,16 +521,13 @@ class Engine {
 
   /// Pulls up to `want` frames of the current generation from the ring into
   /// `dst` at `offset`, logging them in history and records. Drops stale
-  /// chunks and, while a loop region is armed, frames at or beyond its end
-  /// (read-ahead decoded before the region was set). Sets `eosSeen_` at the end
+  /// chunks (older seek generation or loop epoch). Sets `eosSeen_` at the end
   /// of the stream.
   int pull(float *const *dst, int offset, int want) {
-    int64_t ls = 0, le = 0;
-    bool loopOn = loopRegion(ls, le);
     int got = 0;
     while (got < want) {
       uint64_t r = readIndex_.load(std::memory_order_relaxed);
-      if (r >= writeIndex_.load(std::memory_order_acquire)) break;
+      if (r >= readLimit()) break;
       Chunk &ch = chunks_[r % kChunkCount];
       if (ch.generation != renderGeneration_) {
         if (isOlderGeneration(ch.generation, renderGeneration_)) {
@@ -434,6 +535,10 @@ class Engine {
           continue;
         }
         break;  // decoded for a seek this render pass has not adopted yet
+      }
+      if (!usable(r, ch)) {
+        popChunk();
+        continue;
       }
       if (ch.eos) {
         if (!eosSeen_) {
@@ -444,12 +549,11 @@ class Engine {
       }
       int64_t src = ch.sourceStart + cursor_;
       int64_t avail = ch.frames - cursor_;
-      if (loopOn) {
-        if (src >= le) {
-          popChunk();
-          continue;
-        }
-        avail = std::min<int64_t>(avail, le - src);
+      bool truncated = r == truncIndex_;
+      if (truncated) avail = std::min<int64_t>(avail, truncEnd_ - src);
+      if (avail <= 0) {
+        popChunk();
+        continue;
       }
       int take = static_cast<int>(std::min<int64_t>(avail, want - got));
       bool startsWrap = cursor_ == 0 && ch.wrap;
@@ -463,7 +567,8 @@ class Engine {
       T_ += take;
       cursor_ += take;
       got += take;
-      if (cursor_ >= ch.frames || (loopOn && ch.sourceStart + cursor_ >= le)) popChunk();
+      nextSource_ = src + take;
+      if (cursor_ >= ch.frames || (truncated && nextSource_ >= truncEnd_)) popChunk();
     }
     return got;
   }
@@ -472,11 +577,9 @@ class Engine {
   /// whether the end of the stream follows them.
   int available(int need, bool &eosOut) const {
     eosOut = false;
-    int64_t ls = 0, le = 0;
-    bool loopOn = loopRegion(ls, le);
     int64_t total = 0;
     uint64_t r = readIndex_.load(std::memory_order_relaxed);
-    uint64_t w = writeIndex_.load(std::memory_order_acquire);
+    uint64_t w = readLimit();
     int skipCursor = cursor_;
     for (; r < w && total < need; ++r) {
       const Chunk &ch = chunks_[r % kChunkCount];
@@ -487,14 +590,17 @@ class Engine {
         }
         break;
       }
+      if (!usable(r, ch)) {
+        skipCursor = 0;
+        continue;
+      }
       if (ch.eos) {
         eosOut = true;
         break;
       }
-      int64_t start = ch.sourceStart + skipCursor;
       int64_t frames = ch.frames - skipCursor;
-      if (loopOn) {
-        frames = start >= le ? 0 : std::min<int64_t>(frames, le - start);
+      if (r == truncIndex_) {
+        frames = std::max<int64_t>(0, std::min<int64_t>(frames, truncEnd_ - ch.sourceStart - skipCursor));
       }
       total += frames;
       skipCursor = 0;
@@ -502,16 +608,75 @@ class Engine {
     return static_cast<int>(std::min<int64_t>(total, need));
   }
 
-  /// Drops chunks decoded for an earlier seek generation. Must run while
-  /// waiting for post-seek audio: a ring full of stale chunks would otherwise
-  /// leave the decoder no room to deliver the new position.
+  /// Drops stale chunks (earlier seek generation or loop epoch) from the
+  /// head of the ring. Must run while waiting for post-seek audio: a ring
+  /// full of stale chunks would otherwise leave the decoder no room to
+  /// deliver the new position.
   void dropStale() {
     while (true) {
       uint64_t r = readIndex_.load(std::memory_order_relaxed);
-      if (r >= writeIndex_.load(std::memory_order_acquire)) break;
-      if (!isOlderGeneration(chunks_[r % kChunkCount].generation, renderGeneration_)) break;
+      if (r >= readLimit()) break;
+      const Chunk &ch = chunks_[r % kChunkCount];
+      bool stale = isOlderGeneration(ch.generation, renderGeneration_) ||
+                   (ch.generation == renderGeneration_ && !usable(r, ch));
+      if (!stale) break;
       popChunk();
     }
+  }
+
+  /// Adopts a changed loop region: keeps the queued chunks that continue the
+  /// audio linearly and do not cross the new loop end, and asks the decoder to
+  /// continue right after them. Everything decoded later under the old region
+  /// (e.g. read-ahead that already wrapped at the old end) becomes stale.
+  void adoptLoopEpoch() {
+    int64_t ls = 0, le = 0;
+    uint32_t epoch = readLoop(ls, le);
+    if (epoch == renderLoopEpoch_) return;
+    bool loopOn = ls >= 0 && le > ls;
+    uint64_t head = readIndex_.load(std::memory_order_relaxed);
+    uint64_t w = readLimit();
+    uint64_t keep = head;
+    int64_t resume = -1;
+    uint64_t truncIndex = UINT64_MAX;
+    int64_t truncEnd = 0;
+    if (eosSeen_ || ended_) {
+      keep = w;  // draining the end: keep what is queued, decoder stays idle
+    } else {
+      int64_t expected = nextSource_ >= 0 ? nextSource_ : fallbackPosition_;
+      for (; keep < w; ++keep) {
+        const Chunk &ch = chunks_[keep % kChunkCount];
+        bool partlyPlayed = keep == head && cursor_ > 0;
+        if (ch.generation != renderGeneration_ || !usable(keep, ch) || ch.eos) break;
+        if (ch.wrap && !partlyPlayed) break;  // a wrap decided under the old region
+        int64_t start = ch.sourceStart + (keep == head ? cursor_ : 0);
+        int64_t end = ch.sourceStart + ch.frames;
+        if (keep == truncIndex_) end = std::min(end, truncEnd_);
+        if (start != expected) break;
+        if (loopOn && start < le && end > le) {
+          // Crosses the new end: keep it up to there; the decoder wraps.
+          truncIndex = keep++;
+          truncEnd = le;
+          expected = le;
+          break;
+        }
+        expected = end;
+      }
+      if (keep == head && cursor_ > 0) {
+        // Nothing of the partly played head chunk is kept: release it so
+        // the decoder's rewind never overwrites a slot still being read.
+        popChunk();
+        keep = head + 1;
+      }
+      resume = expected;
+    }
+    truncIndex_ = truncIndex;
+    truncEnd_ = truncEnd;
+    renderLoopEpoch_ = epoch;
+    keepIndex_ = keep;
+    keepShared_.store(keep, std::memory_order_relaxed);
+    resumeFrame_.store(resume, std::memory_order_relaxed);
+    resumeGeneration_.store(renderGeneration_, std::memory_order_relaxed);
+    loopAck_.store(epoch, std::memory_order_release);
   }
 
   void adoptGeneration() {
@@ -528,7 +693,12 @@ class Engine {
     recordCount_ = 0;
     wrapSeq_ = 0;
     audibleWrapSeq_ = 0;
+    nextSource_ = -1;
+    truncIndex_ = UINT64_MAX;
     fallbackPosition_ = seekTarget_.load(std::memory_order_relaxed);
+    // Position first, so a status read never pairs the new ack with the
+    // pre-seek position.
+    position_.store(fallbackPosition_, std::memory_order_relaxed);
     ackGeneration_.store(g, std::memory_order_release);
   }
 
@@ -621,6 +791,8 @@ class Engine {
     float *const *out = outVec.data();
     adoptGeneration();
     dropStale();
+    adoptLoopEpoch();
+    dropStale();
     double r = std::min(kMaxRate, std::max(kMinRate, rate_.load(std::memory_order_relaxed)));
     double p = std::min(kMaxPitch, std::max(kMinPitch, pitch_.load(std::memory_order_relaxed)));
     bool wantActive = std::fabs(r - 1.0) > 1e-6 || std::fabs(p - 1.0) > 1e-6;
@@ -646,6 +818,7 @@ class Engine {
       }
       if (avail < need && !eos) {
         // Still decoding after the seek: silence until enough audio arrived.
+        hungry_.store(true, std::memory_order_relaxed);
         zeroOutput(out, 0, n);
         publish(static_cast<double>(T_));
         return 0;
@@ -684,6 +857,7 @@ class Engine {
           T_ += nIn - got;
         } else if (got == 0) {
           // Decoder underrun: keep the stretcher's state, output silence.
+          hungry_.store(true, std::memory_order_relaxed);
           zeroOutput(out, 0, n);
           publish(a0);
           return 0;
@@ -704,6 +878,7 @@ class Engine {
       int got = (eosSeen_ || replay >= n) ? 0 : pull(out, replay, n - replay);
       int filled = replay + got;
       if (filled < n) zeroOutput(out, filled, n - filled);
+      if (filled < n && !eosSeen_) hungry_.store(true, std::memory_order_relaxed);
       if (filled == 0 && !eosSeen_) {
         publish(a0);  // decoder underrun
         return 0;

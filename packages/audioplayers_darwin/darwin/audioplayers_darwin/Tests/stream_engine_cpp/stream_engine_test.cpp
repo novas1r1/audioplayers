@@ -10,6 +10,7 @@
 //         /I..\..\Sources\SignalsmithBridge\vendor stream_engine_test.cpp
 
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -172,13 +173,153 @@ void testGaplessLoopInBypass() {
 }
 
 void testLoopSetWhilePastEnd() {
-  std::puts("arming a loop behind the playhead jumps to the loop start");
+  std::puts("arming a loop behind the playhead plays on (as on Android)");
   Harness h(1, 400000, false);
   for (int i = 0; i < 40; ++i) h.render(1024);  // ~41k frames in, read-ahead further
   h.engine.setLoop(2000, 8000);
-  for (int i = 0; i < 4; ++i) h.render(1024);
-  int64_t pos = h.engine.positionFrame();
-  CHECK(pos >= 2000 && pos < 8000, "pos %lld", (long long)pos);
+  int64_t expected = 40 * 1024;
+  bool ok = true;
+  for (int block = 0; block < 40; ++block) {
+    h.render(1024);
+    for (int i = 0; i < 1024; ++i, ++expected)
+      if (h.out[0][i] != h.reader.sample(0, expected)) ok = false;
+  }
+  CHECK(ok, "output not continuous after arming a loop behind the playhead");
+  CHECK(h.engine.loopWrapCount() == 0, "wraps %llu", (unsigned long long)h.engine.loopWrapCount());
+}
+
+/// Renders `blocks` bypass blocks of 512 and checks every output sample
+/// against the expected source sequence, wrapping [ls, le) when le > 0.
+/// Returns false at the first mismatch (a jump, repeat or dropout).
+bool playsExactly(Harness &h, int64_t &expected, int blocks, int64_t ls, int64_t le) {
+  for (int block = 0; block < blocks; ++block) {
+    h.render(512);
+    for (int i = 0; i < 512; ++i) {
+      if (le > 0 && expected == le) expected = ls;
+      if (h.out[0][i] != h.reader.sample(0, expected)) {
+        std::printf("  mismatch at block %d frame %d: expected source %lld\n", block, i,
+                    (long long)expected);
+        return false;
+      }
+      ++expected;
+    }
+  }
+  return true;
+}
+
+void testExtendLoopAfterReadAheadWrapped() {
+  std::puts("extending the loop end after the read-ahead wrapped continues to the new end");
+  Harness h(1, 400000, false);
+  h.engine.setLoop(1000, 20000);
+  int64_t expected = 0;
+  CHECK(playsExactly(h, expected, 36, 1000, 20000), "before the change");  // to 18432
+  h.engine.setLoop(1000, 30000);
+  // 18432 -> 30000 -> wrap to 1000 and on: gapless, exact.
+  CHECK(playsExactly(h, expected, 40, 1000, 30000), "after extending");
+  CHECK(h.engine.loopWrapCount() == 1, "wraps %llu", (unsigned long long)h.engine.loopWrapCount());
+}
+
+void testClearLoopAfterReadAheadWrapped() {
+  std::puts("clearing the loop after the read-ahead wrapped plays straight on");
+  Harness h(1, 400000, false);
+  h.engine.setLoop(1000, 20000);
+  int64_t expected = 0;
+  CHECK(playsExactly(h, expected, 36, 1000, 20000), "before the change");
+  h.engine.setLoop(-1, -1);
+  CHECK(playsExactly(h, expected, 20, 0, 0), "after clearing");
+  CHECK(h.engine.loopWrapCount() == 0, "wraps %llu", (unsigned long long)h.engine.loopWrapCount());
+}
+
+void testMoveLoopStartWhilePlaying() {
+  std::puts("moving the loop start while playing wraps to the new start, gaplessly");
+  Harness h(1, 400000, false);
+  h.engine.setLoop(1000, 20000);
+  int64_t expected = 0;
+  CHECK(playsExactly(h, expected, 20, 1000, 20000), "before the change");  // to 10240
+  h.engine.setLoop(5000, 20000);
+  CHECK(playsExactly(h, expected, 40, 5000, 20000), "after moving the start");
+}
+
+void testExtendLoopWhileStretched() {
+  std::puts("extending the loop at rate 0.75 keeps playing forward without a dropout");
+  Harness h(1, 400000, true);
+  h.engine.setRate(0.75);
+  h.engine.setLoop(10000, 30000);
+  // Far enough from the old end that the stretcher (~4.6k input frames of
+  // latency at 0.75x) has not consumed the wrap yet.
+  while (h.engine.positionFrame() < 20000) h.render(512);
+  h.engine.setLoop(10000, 60000);
+  int64_t prev = h.engine.positionFrame();
+  bool forward = true, silent = false;
+  for (int i = 0; i < 80; ++i) {  // ~30k source frames at 0.75x
+    h.render(512);
+    int64_t p = h.engine.positionFrame();
+    if (p < prev) forward = false;
+    if (h.rms(512) < 0.05) silent = true;
+    prev = p;
+  }
+  CHECK(forward, "position jumped back after extending the loop");
+  CHECK(!silent, "silent block after extending the loop");
+  CHECK(prev > 30000, "pos %lld did not pass the old loop end", (long long)prev);
+  CHECK(h.engine.loopWrapCount() == 0, "wraps %llu", (unsigned long long)h.engine.loopWrapCount());
+}
+
+void testShrinkLoopEndInsideTheCurrentChunk() {
+  std::puts("pulling the loop end in just ahead of the playhead wraps there, gaplessly");
+  Harness h(1, 400000, false);
+  h.engine.setLoop(1000, 30000);
+  int64_t expected = 0;
+  CHECK(playsExactly(h, expected, 21, 1000, 30000), "before the change");  // to 10752
+  // Inside the partly played chunk 10240..12288, one block ahead: the decoder
+  // needs one callback to deliver the wrapped audio (a new end inside the
+  // block being rendered underruns once).
+  h.engine.setLoop(1000, 11500);
+  CHECK(playsExactly(h, expected, 60, 1000, 11500), "after shrinking");
+  CHECK(h.engine.loopWrapCount() >= 2, "wraps %llu", (unsigned long long)h.engine.loopWrapCount());
+}
+
+void testLoopChangedAfterTheWrapWasConsumed() {
+  std::puts("changing the loop right after a wrap keeps the wrapped audio");
+  Harness h(1, 400000, false);
+  h.engine.setLoop(1000, 5100);
+  int64_t expected = 0;
+  CHECK(playsExactly(h, expected, 11, 1000, 5100), "before the change");  // just past the wrap
+  h.engine.setLoop(1000, 8000);
+  CHECK(playsExactly(h, expected, 40, 1000, 8000), "after the change");
+}
+
+void testSeekThenMoveLoop() {
+  std::puts("seek into a new section, then move the loop there");
+  Harness h(1, 400000, false);
+  h.engine.setLoop(10000, 20000);
+  for (int i = 0; i < 10; ++i) h.render(512);
+  h.engine.seek(30000);
+  h.render(512);  // adopts the seek
+  h.fill();       // decoder runs with the old loop still armed
+  h.engine.setLoop(30000, 40000);
+  int64_t minPos = INT64_MAX;
+  for (int i = 0; i < 40; ++i) {
+    h.render(512);
+    minPos = std::min<int64_t>(minPos, h.engine.positionFrame());
+  }
+  CHECK(minPos >= 30000, "played the old loop region (min pos %lld)", (long long)minPos);
+  CHECK(h.engine.positionFrame() < 40000, "pos %lld", (long long)h.engine.positionFrame());
+}
+
+void testLoopBehindSeekWithFullRingDoesNotStall() {
+  std::puts("arming a loop while the post-seek ring is full does not stall");
+  Harness h(1, 400000, false);
+  h.render(512);
+  h.engine.seek(100000);
+  h.segCount = h.engine.render(h.outPtrs.data(), 512, h.segs, 8);  // adopt, no decode
+  h.fill();                                                        // ring full from 100000
+  h.engine.setLoop(2000, 8000);
+  double total = 0;
+  for (int i = 0; i < 20; ++i) {
+    h.render(512);
+    total += h.rms(512);
+  }
+  CHECK(total > 0, "stuck in silence");
 }
 
 void testStretchedHalfSpeed() {
@@ -416,6 +557,14 @@ int main() {
   testSeekWhileStretched();
   testLargeCallbackIsSplit();
   testUnderrunIsSilentAndRecovers();
+  testExtendLoopAfterReadAheadWrapped();
+  testClearLoopAfterReadAheadWrapped();
+  testMoveLoopStartWhilePlaying();
+  testExtendLoopWhileStretched();
+  testShrinkLoopEndInsideTheCurrentChunk();
+  testLoopChangedAfterTheWrapWasConsumed();
+  testSeekThenMoveLoop();
+  testLoopBehindSeekWithFullRingDoesNotStall();
   if (failures == 0) {
     std::puts("ALL PASSED");
     return 0;

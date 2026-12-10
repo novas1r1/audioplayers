@@ -32,11 +32,15 @@ final class StretchEnginePlayer {
   let durationMs: Int
 
   private let core: SignalsmithStreamCore
-  private let engine = AVAudioEngine()
-  private let sourceNode: AVAudioSourceNode
   private let format: AVAudioFormat
   private let clickMixer: EngineClickMixer
   private let sampleRate: Double
+  // Replaced after a media-services reset (Apple requires a new engine and
+  // new nodes then); the core and its playback state survive.
+  private var engine = AVAudioEngine()
+  private var sourceNode: AVAudioSourceNode
+  private var engineConfigObserver: NSObjectProtocol?
+  private var volume: Float
 
   /// Whether playback should be running (the engine itself may have been
   /// stopped by the system; the poll timer restarts it).
@@ -65,14 +69,57 @@ final class StretchEnginePlayer {
       renderBlock: StretchEnginePlayer.makeRenderBlock(core: core, clickMixer: clickMixer)
     )
 
+    self.volume = Float(volume)
+
     core.setRate(rate)
     core.setPitch(pitch)
 
+    wireEngine()
+    registerObservers()
+  }
+
+  /// Attaches the source node to the current engine and observes the
+  /// engine's configuration changes.
+  private func wireEngine() {
     engine.attach(sourceNode)
     engine.connect(sourceNode, to: engine.mainMixerNode, format: format)
-    engine.mainMixerNode.outputVolume = Float(volume)
+    engine.mainMixerNode.outputVolume = volume
     engine.prepare()
-    registerObservers()
+    engineConfigObserver = NotificationCenter.default.addObserver(
+      forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
+    ) { [weak self] _ in
+      Task { @MainActor in
+        self?.lastRestartAttempt = .distantPast
+        self?.restartIfNeeded(reason: "configuration change")
+      }
+    }
+  }
+
+  /// Media services were reset: the old engine is dead. Builds a new engine
+  /// and source node around the same core and resumes if playing.
+  private func rebuildEngine() {
+    guard !disposed else { return }
+    if let observer = engineConfigObserver {
+      NotificationCenter.default.removeObserver(observer)
+      engineConfigObserver = nil
+    }
+    engine.stop()
+    engine = AVAudioEngine()
+    sourceNode = AVAudioSourceNode(
+      format: format,
+      renderBlock: StretchEnginePlayer.makeRenderBlock(core: core, clickMixer: clickMixer)
+    )
+    wireEngine()
+    guard isPlaying else { return }
+    do {
+      try startEngine()
+      onLog?("StretchEnginePlayer: engine rebuilt after a media services reset")
+    } catch {
+      onLog?("StretchEnginePlayer: engine rebuild failed: \(error)")
+      isPlaying = false
+      stopPolling()
+      onPlayingChanged?(false, "error:engine")
+    }
   }
 
   /// Built outside the main actor: the block runs on the real-time audio
@@ -136,7 +183,8 @@ final class StretchEnginePlayer {
   }
 
   func setVolume(_ volume: Double) {
-    engine.mainMixerNode.outputVolume = Float(volume)
+    self.volume = Float(volume)
+    engine.mainMixerNode.outputVolume = self.volume
   }
 
   func setClickTrack(_ config: ClickTrackConfig?) {
@@ -162,6 +210,10 @@ final class StretchEnginePlayer {
       NotificationCenter.default.removeObserver(observer)
     }
     observers = []
+    if let observer = engineConfigObserver {
+      NotificationCenter.default.removeObserver(observer)
+      engineConfigObserver = nil
+    }
     // stop() returns once no render callback is running any more, so the
     // core can be shut down safely afterwards.
     engine.stop()
@@ -259,18 +311,8 @@ final class StretchEnginePlayer {
   // MARK: system events
 
   private func registerObservers() {
-    let center = NotificationCenter.default
-    observers.append(
-      center.addObserver(
-        forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
-      ) { [weak self] _ in
-        Task { @MainActor in
-          self?.lastRestartAttempt = .distantPast
-          self?.restartIfNeeded(reason: "configuration change")
-        }
-      })
-
     #if os(iOS)
+      let center = NotificationCenter.default
       let session = AVAudioSession.sharedInstance()
       observers.append(
         center.addObserver(
@@ -298,8 +340,7 @@ final class StretchEnginePlayer {
           queue: .main
         ) { [weak self] _ in
           Task { @MainActor in
-            self?.lastRestartAttempt = .distantPast
-            self?.restartIfNeeded(reason: "media services reset")
+            self?.rebuildEngine()
           }
         })
     #endif
