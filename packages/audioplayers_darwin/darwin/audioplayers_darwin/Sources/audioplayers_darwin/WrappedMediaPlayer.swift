@@ -41,6 +41,12 @@ enum ReleaseMode: String {
   /// has no tap, e.g. no audio track or tap creation failed).
   private var clickTapContext: ClickTrackTapContext?
 
+  /// Signalsmith/AVAudioEngine backend for the current source, or nil when the
+  /// source plays through AVPlayer. Local files use it — tempo changes then
+  /// sound like Android instead of AVPlayer's `.timeDomain` algorithm;
+  /// remote URLs and files AVAudioFile cannot read fall back to AVPlayer.
+  private var stretchPlayer: StretchEnginePlayer?
+
   /// Metronome click configuration. Stored always (survives source swaps —
   /// each new item's tap is seeded with it) and pushed to the live tap
   /// immediately; mirrors the Android WrappedPlayer.clickTrack semantics.
@@ -50,6 +56,7 @@ enum ReleaseMode: String {
         return
       }
       clickTapContext?.setConfig(clickTrack)
+      stretchPlayer?.setClickTrack(clickTrack)
     }
   }
 
@@ -63,6 +70,7 @@ enum ReleaseMode: String {
         return
       }
       clickTapContext?.setPitch(pitchMultiplier)
+      stretchPlayer?.setPitch(pitchMultiplier)
     }
   }
 
@@ -109,11 +117,22 @@ enum ReleaseMode: String {
     isLocal: Bool,
     mimeType: String? = nil
   ) async throws {
+    if self.url == url && stretchPlayer != nil {
+      self.eventHandler.onPrepared(isPrepared: true)
+      return
+    }
+
     let playbackStatus = player.currentItem?.status
 
     if self.url != url || playbackStatus == .failed || playbackStatus == nil {
       reset()
       self.url = url
+      if isLocal, let engine = makeStretchPlayer(url: url) {
+        stretchPlayer = engine
+        eventHandler.onDuration(millis: engine.durationMs)
+        eventHandler.onPrepared(isPrepared: true)
+        return
+      }
       let playerItem = try createPlayerItem(url: url, isLocal: isLocal, mimeType: mimeType)
       // Need to observe item status immediately after creating:
       try await setUpPlayerItemStatusObservation(playerItem)
@@ -134,6 +153,9 @@ enum ReleaseMode: String {
   }
 
   func getDuration() -> Int? {
+    if let engine = stretchPlayer {
+      return engine.durationMs
+    }
     guard let duration = getDurationCMTime() else {
       return nil
     }
@@ -141,6 +163,9 @@ enum ReleaseMode: String {
   }
 
   func getCurrentPosition() -> Int? {
+    if let engine = stretchPlayer {
+      return engine.positionMs
+    }
     guard let time = getCurrentCMTime() else {
       return nil
     }
@@ -149,11 +174,27 @@ enum ReleaseMode: String {
 
   func pause() {
     isPlaying = false
+    if let engine = stretchPlayer {
+      engine.pause()
+      return
+    }
     player.pause()
   }
 
   func resume() {
     isPlaying = true
+    if let engine = stretchPlayer {
+      do {
+        try engine.play()
+      } catch {
+        isPlaying = false
+        eventHandler.onError(
+          code: "DarwinAudioError",
+          message: "Failed to start the audio engine",
+          details: "AVAudioEngine.start failed on resume: \(error)")
+      }
+      return
+    }
     configParameters(player: player)
     if #available(iOS 10.0, macOS 10.12, *) {
       player.playImmediately(atRate: Float(playbackRate))
@@ -165,11 +206,16 @@ enum ReleaseMode: String {
 
   func setVolume(volume: Double) {
     self.volume = volume
+    stretchPlayer?.setVolume(volume)
     player.volume = Float(volume)
   }
 
   func setPlaybackRate(playbackRate: Double) {
     self.playbackRate = playbackRate
+    if let engine = stretchPlayer {
+      engine.setRate(playbackRate)
+      return
+    }
     if isPlaying {
       // Setting the rate causes the player to resume playing. So setting it only, when already playing.
       player.rate = Float(playbackRate)
@@ -191,10 +237,14 @@ enum ReleaseMode: String {
   func setLoopRegion(enabled: Bool, startMs: Int?, endMs: Int?) {
     guard enabled, let startMs = startMs, let endMs = endMs, endMs > startMs else {
       loopRegion = nil
+      stretchPlayer?.setLoopRegion(startMs: nil, endMs: nil)
       refreshLoopBoundaryObserver()
       return
     }
     loopRegion = (startMs: startMs, endMs: endMs)
+    // The stretch engine wraps gaplessly in its decoder; the AVPlayer
+    // boundary observer below is a no-op then (AVPlayer holds no item).
+    stretchPlayer?.setLoopRegion(startMs: startMs, endMs: endMs)
     refreshLoopBoundaryObserver()
   }
 
@@ -238,6 +288,13 @@ enum ReleaseMode: String {
   }
 
   func seek(time: CMTime) async {
+    if let engine = stretchPlayer {
+      // Takes effect on the next render callback; the reported position is
+      // the target from now on, so the seek is complete for Dart already.
+      engine.seek(toMs: fromCMTime(time: time))
+      eventHandler.onSeekComplete()
+      return
+    }
     guard let currentItem = player.currentItem else {
       return
     }
@@ -310,6 +367,45 @@ enum ReleaseMode: String {
 
     playerItem.audioTimePitchAlgorithm = AVAudioTimePitchAlgorithm.timeDomain
     return playerItem
+  }
+
+  /// Opens a local file in the Signalsmith/AVAudioEngine backend, seeded with
+  /// the current rate, pitch, volume and click track. Returns nil (the caller
+  /// falls back to AVPlayer) when AVAudioFile cannot read the file.
+  private func makeStretchPlayer(url: String) -> StretchEnginePlayer? {
+    let fileURL = URL(fileURLWithPath: url.deletingPrefix("file://"))
+    let engine: StretchEnginePlayer
+    do {
+      engine = try StretchEnginePlayer(
+        fileURL: fileURL,
+        clickTrack: clickTrack,
+        rate: playbackRate,
+        pitch: pitchMultiplier,
+        volume: volume
+      )
+    } catch {
+      eventHandler.onLog(
+        message: "StretchEnginePlayer unavailable (\(error)); playing via AVPlayer instead")
+      return nil
+    }
+    engine.onLoopWrap = { [weak self] in
+      guard let self = self, let region = self.loopRegion else { return }
+      self.eventHandler.onLoopWrap(positionMs: region.startMs)
+    }
+    engine.onEnded = { [weak self] in
+      Task { @MainActor in
+        await self?.onSoundComplete()
+      }
+    }
+    engine.onPlayingChanged = { [weak self] isPlaying, reason in
+      guard let self = self else { return }
+      self.isPlaying = isPlaying
+      self.eventHandler.onPlayingChanged(isPlaying: isPlaying, reason: reason)
+    }
+    engine.onLog = { [weak self] message in
+      self?.eventHandler.onLog(message: message)
+    }
+    return engine
   }
 
   /// Attaches the metronome click tap to the item via an AVAudioMix, seeded
@@ -412,6 +508,8 @@ enum ReleaseMode: String {
       loopBoundaryObserver = nil
     }
     loopRegion = nil
+    stretchPlayer?.dispose()
+    stretchPlayer = nil
     // Drop our tap reference only — never mutate audioMix on a live item.
     // The tap itself (and the retained context) is torn down by the item's
     // deallocation via the finalize callback.
@@ -434,6 +532,9 @@ enum ReleaseMode: String {
     if !isPlaying {
       return
     }
+    // AVPlayer stops by itself at the end; the engine would play on from the
+    // seek to 0 below, so stop it here (loop mode resumes it afterwards).
+    stretchPlayer?.pause()
 
     reference.controlAudioSession()
     eventHandler.onComplete()

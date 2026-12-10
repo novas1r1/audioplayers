@@ -1,3 +1,7 @@
+## Unreleased (RepeatLab fork)
+
+ - **FEAT**: Local files play through a new AVAudioEngine backend (`StretchEnginePlayer`) whose tempo and pitch changes run in Signalsmith Stretch — the same stretcher as the Android ExoPlayer fork — instead of AVPlayer's low-quality `.timeDomain` algorithm. Includes a sample-exact gapless loop region (the decoder wraps itself, no seek; moving the loop points while playing keeps the audio continuous; as on Android, a loop armed behind the playhead does not jump back), bypass at 1.0x without pitch shift, gap-free switching between bypass and stretching, metronome clicks mixed after the stretcher, and native handling of interruptions, lost routes and engine configuration changes (reported as `audio.onPlayingChanged`). Remote URLs and files AVAudioFile cannot open keep using AVPlayer.
+
 ## 6.5.0
 
  - **FEAT**(android): Compatibility with Built-In Kotlin ([#1991](https://github.com/bluefireteam/audioplayers/issues/1991)). ([687218b9](https://github.com/bluefireteam/audioplayers/commit/687218b96682a7bcadd9490572db692dbc9a2f07))

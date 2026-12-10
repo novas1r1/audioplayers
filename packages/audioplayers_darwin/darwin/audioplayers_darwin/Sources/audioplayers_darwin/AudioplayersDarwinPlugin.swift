@@ -501,6 +501,13 @@ class AudioPlayersStreamHandler: NSObject, FlutterStreamHandler {
     sendEvent(["event": "audio.onComplete"])
   }
 
+  /// Reports a playing-state change Dart did not request (interruption,
+  /// lost audio route, engine failure). Same event as the Android
+  /// `handlePlayingChanged`; the Dart AudioPlayer mirrors it into its state.
+  func onPlayingChanged(isPlaying: Bool, reason: String) {
+    sendEvent(["event": "audio.onPlayingChanged", "value": isPlaying, "reason": reason] as [String: Any])
+  }
+
   func onDuration(millis: Int) {
     sendEvent(["event": "audio.onDuration", "value": millis] as [String: Any])
   }
