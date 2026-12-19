@@ -64,7 +64,9 @@ class WrappedPlayer internal constructor(
         set(value) {
             if (field != value) {
                 field = value
-                if (playing) {
+                // Not only while playing: ExoPlayer takes a new rate at any
+                // time without starting, and nothing re-applies it on start.
+                if (!released) {
                     player?.setRate(value)
                 }
             }
@@ -413,6 +415,9 @@ class WrappedPlayer internal constructor(
     private fun PlayerWrapper.configAndPrepare() {
         setVolumeAndBalance(volume, balance)
         setLooping(isLooping)
+        // The time-stretch processor outlives the source, so it would keep the
+        // rate of the previous one.
+        setRate(rate)
         setPitchShift(pitchShift)
         setClickTrack(clickTrack)
         setLoopRegion(loopRegion)
