@@ -14,9 +14,11 @@ let package = Package(
   ],
   dependencies: [],
   targets: [
-    // Objective-C++ bridge over the header-only Signalsmith Stretch library
-    // (independent pitch shifting). Kept in its own target because SwiftPM
-    // does not allow Swift and Objective-C++ in a single target; the
+    // Objective-C++ bridge over the header-only Signalsmith Stretch library:
+    // independent pitch shifting for the AVPlayer tap (SignalsmithProcessor)
+    // and the AVAudioEngine stretch backend (SignalsmithStreamCore over the
+    // pure C++ SignalsmithStreamEngine.hpp). Kept in its own target because
+    // SwiftPM does not allow Swift and Objective-C++ in a single target; the
     // CocoaPods build compiles the same sources into the one plugin module.
     .target(
       name: "SignalsmithBridge",
@@ -29,6 +31,10 @@ let package = Package(
         // Resolves `signalsmith-stretch/…` and (transitively)
         // `signalsmith-linear/…` to the vendored headers.
         .headerSearchPath("vendor")
+      ],
+      linkerSettings: [
+        .linkedFramework("AVFoundation"),
+        .linkedFramework("AudioToolbox"),
       ]
     ),
     .target(

@@ -18,13 +18,20 @@ Pod::Spec.new do |s|
   # via the umbrella (no import needed). The vendored Signalsmith headers are
   # NOT globbed as sources — they are reached via HEADER_SEARCH_PATHS below
   # and kept in the pod tree via preserve_paths.
+  # SignalsmithStreamCore (the AVAudioEngine stretch backend) wraps the pure
+  # C++ SignalsmithStreamEngine.hpp, which the .mm includes by relative path.
   s.source_files = 'audioplayers_darwin/Sources/audioplayers_darwin/**/*.swift',
                    'audioplayers_darwin/Sources/SignalsmithBridge/SignalsmithProcessor.mm',
-                   'audioplayers_darwin/Sources/SignalsmithBridge/include/SignalsmithProcessor.h'
-  s.public_header_files = 'audioplayers_darwin/Sources/SignalsmithBridge/include/SignalsmithProcessor.h'
-  s.preserve_paths = 'audioplayers_darwin/Sources/SignalsmithBridge/vendor/**/*'
-  # MTAudioProcessingTap (metronome click track) lives in MediaToolbox.
-  s.frameworks = 'MediaToolbox'
+                   'audioplayers_darwin/Sources/SignalsmithBridge/SignalsmithStreamCore.mm',
+                   'audioplayers_darwin/Sources/SignalsmithBridge/include/SignalsmithProcessor.h',
+                   'audioplayers_darwin/Sources/SignalsmithBridge/include/SignalsmithStreamCore.h'
+  s.public_header_files = 'audioplayers_darwin/Sources/SignalsmithBridge/include/SignalsmithProcessor.h',
+                          'audioplayers_darwin/Sources/SignalsmithBridge/include/SignalsmithStreamCore.h'
+  s.preserve_paths = 'audioplayers_darwin/Sources/SignalsmithBridge/vendor/**/*',
+                     'audioplayers_darwin/Sources/SignalsmithBridge/SignalsmithStreamEngine.hpp'
+  # MTAudioProcessingTap (metronome click track) lives in MediaToolbox;
+  # AVAudioEngine/AVAudioFile (stretch backend) in AVFoundation.
+  s.frameworks = 'MediaToolbox', 'AVFoundation', 'AudioToolbox'
   s.ios.dependency 'Flutter'
   s.osx.dependency 'FlutterMacOS'
   s.ios.deployment_target = '13.0'

@@ -156,7 +156,8 @@ class AudioPlayer {
   /// platform paused playback on an audio-focus loss, resumed it on focus
   /// gain, or stopped it after a playback error / failed stall recovery.
   /// [state] follows these automatically; listen here for the raw signal.
-  /// Currently emitted by the Android implementation only.
+  /// Emitted by the Android implementation and by the iOS/macOS stretch
+  /// engine (local files: interruptions, lost audio routes, engine failures).
   Stream<bool> get onNativePlayingChanged => eventStream
       .where((event) => event.eventType == AudioEventType.playingChanged)
       .map((event) => event.isPlaying!);
